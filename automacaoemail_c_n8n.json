@@ -1,0 +1,980 @@
+{
+  "name": "Automação E-mail",
+  "nodes": [
+    {
+      "parameters": {
+        "resource": "thread",
+        "operation": "get",
+        "threadId": "={{ $json.threadId }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        224,
+        0
+      ],
+      "id": "5decd2fc-f426-4dab-a845-09dbc0da6f15",
+      "name": "Obter thread completa",
+      "webhookId": "3d36e03a-b4bd-4e48-be68-1427c902fe86",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "VyectAratPGYCgpU",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst results = [];\n\n// Extrator via Regex de alta precisão\nfunction extrairEmailDeTexto(texto) {\n  if (!texto || typeof texto !== 'string') return '';\n  const matchAngle = texto.match(/<([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})>/);\n  if (matchAngle && matchAngle[1]) return matchAngle[1].toLowerCase().trim();\n  const matchRegex = texto.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})/);\n  return matchRegex ? matchRegex[1].toLowerCase().trim() : '';\n}\n\n// Varredura recursiva para encontrar 'from' ou qualquer email de remetente no objeto\nfunction encontrarFromRecursivo(obj) {\n  if (!obj || typeof obj !== 'object') return '';\n\n  // 1. Array de headers clássico do Gmail API: [{ name: 'From', value: '...' }]\n  if (Array.isArray(obj)) {\n    for (const el of obj) {\n      if (el && typeof el === 'object' && el.name && el.name.toLowerCase() === 'from' && el.value) {\n        const email = extrairEmailDeTexto(el.value);\n        if (email) return email;\n      }\n      const busca = encontrarFromRecursivo(el);\n      if (busca) return busca;\n    }\n    return '';\n  }\n\n  // 2. Chaves diretas comuns no n8n\n  const chavesFrom = ['from', 'From', 'sender', 'senderEmail', 'replyTo', 'reply-to'];\n  for (const k of chavesFrom) {\n    if (obj[k]) {\n      if (typeof obj[k] === 'string') {\n        const email = extrairEmailDeTexto(obj[k]);\n        if (email) return email;\n      } else if (typeof obj[k] === 'object') {\n        if (obj[k].text) {\n          const email = extrairEmailDeTexto(obj[k].text);\n          if (email) return email;\n        }\n        if (Array.isArray(obj[k].value) && obj[k].value[0]?.address) {\n          return obj[k].value[0].address.toLowerCase().trim();\n        }\n      }\n    }\n  }\n\n  // 3. headers como objeto: { from: \"...\", to: \"...\" }\n  if (obj.headers && typeof obj.headers === 'object') {\n    const buscaHeaders = encontrarFromRecursivo(obj.headers);\n    if (buscaHeaders) return buscaHeaders;\n  }\n\n  // 4. payload do Gmail\n  if (obj.payload && typeof obj.payload === 'object') {\n    const buscaPayload = encontrarFromRecursivo(obj.payload);\n    if (buscaPayload) return buscaPayload;\n  }\n\n  // 5. Varredura profunda em todas as chaves\n  for (const chave of Object.keys(obj)) {\n    if (typeof obj[chave] === 'object' && obj[chave] !== null) {\n      const email = encontrarFromRecursivo(obj[chave]);\n      if (email) return email;\n    }\n  }\n\n  return '';\n}\n\n// Varredura recursiva para capturar o Subject\nfunction encontrarSubjectRecursivo(obj) {\n  if (!obj || typeof obj !== 'object') return '';\n  if (Array.isArray(obj)) {\n    for (const el of obj) {\n      if (el && el.name && el.name.toLowerCase() === 'subject' && el.value) return el.value;\n      const busca = encontrarSubjectRecursivo(el);\n      if (busca) return busca;\n    }\n    return '';\n  }\n  if (typeof obj.subject === 'string' && obj.subject) return obj.subject;\n  if (typeof obj.Subject === 'string' && obj.Subject) return obj.Subject;\n  if (obj.headers) {\n    const busca = encontrarSubjectRecursivo(obj.headers);\n    if (busca) return busca;\n  }\n  if (obj.payload) {\n    const busca = encontrarSubjectRecursivo(obj.payload);\n    if (busca) return busca;\n  }\n  return '';\n}\n\nfor (const item of items) {\n  const root = item.json;\n  const messages = Array.isArray(root.messages) ? root.messages : [root];\n  const latestMessage = messages[messages.length - 1] || root;\n\n  const messageId = latestMessage.id || root.id || '';\n  const threadId = root.id || latestMessage.threadId || root.threadId || '';\n\n  // Localiza o e-mail prioritariamente na mensagem mais recente, depois na raiz\n  let senderEmail = encontrarFromRecursivo(latestMessage);\n  if (!senderEmail) senderEmail = encontrarFromRecursivo(root);\n\n  // Localiza o assunto\n  let subject = encontrarSubjectRecursivo(latestMessage);\n  if (!subject) subject = encontrarSubjectRecursivo(root);\n  if (!subject) subject = 'Sem Assunto';\n\n  // Data de referência\n  const timestamp = latestMessage.internalDate \n    ? parseInt(latestMessage.internalDate) \n    : (root.internalDate ? parseInt(root.internalDate) : Date.now());\n  \n  const dateObj = new Date(timestamp);\n  const referenceDateISO = dateObj.toISOString();\n  const referenceDateBR = dateObj.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });\n\n  // Consolidação e sanitização das mensagens\n  let cleanThreadText = '';\n  messages.forEach((msg, idx) => {\n    let rawText = '';\n    if (typeof msg.text === 'string') {\n      rawText = msg.text;\n    } else if (typeof msg.snippet === 'string') {\n      rawText = msg.snippet;\n    } else if (msg.payload?.parts && Array.isArray(msg.payload.parts)) {\n      const part = msg.payload.parts.find(p => p.mimeType === 'text/plain');\n      if (part && part.body?.data) {\n        rawText = Buffer.from(part.body.data, 'base64').toString('utf-8');\n      }\n    }\n\n    let limpo = rawText\n      .replace(/<style[^>]*>[\\s\\S]*?<\\/style>/gi, '')\n      .replace(/<script[^>]*>[\\s\\S]*?<\\/script>/gi, '')\n      .replace(/<[^>]+>/g, ' ')\n      .replace(/&nbsp;/g, ' ')\n      .replace(/\\r\\n|\\r/g, '\\n')\n      .replace(/\\n{3,}/g, '\\n\\n')\n      .trim();\n\n    limpo = limpo.split(/Em\\s.+escreveu:/i)[0].trim();\n    cleanThreadText += `\\n--- [Mensagem ${idx + 1}] ---\\n${limpo}\\n`;\n  });\n\n  results.push({\n    json: {\n      messageId,\n      threadId,\n      senderEmail,\n      subject,\n      referenceDateISO,\n      referenceDateBR,\n      cleanThreadContext: cleanThreadText.trim()\n    }\n  });\n}\n\nreturn results;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        0
+      ],
+      "id": "86555de1-6bf8-4a4e-a4a5-b80e2b2bb54b",
+      "name": "Sanitizar e Montar Contexto"
+    },
+    {
+      "parameters": {
+        "model": "groq/compound-mini",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        624,
+        -32
+      ],
+      "id": "6e6c18a8-49a0-44a3-a7b7-6631e9b328b0",
+      "name": "Groq Chat Model",
+      "credentials": {
+        "groqApi": {
+          "id": "5hxAcDD7dpx7BDsV",
+          "name": "Groq account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=DATA DE REFERÊNCIA DO E-MAIL: {{ $json.referenceDateISO }} (Horário de Brasília: {{ $json.referenceDateBR }})\nREMETENTE: {{ $json.senderEmail }}\nASSUNTO: {{ $json.subject }}\n\nHISTÓRICO DA CONVERSA:\n{{ $json.cleanThreadContext }}",
+        "messages": {
+          "messageValues": [
+            {
+              "message": "=Você é um extrator de dados de agendamento ultrapreciso e estrito. Sua missão é extrair dados de e-mails em formato JSON puro, seguindo rigorosamente estas regras:  1. NUNCA invente informações. Se um campo não estiver explicitamente presente ou logicamente inferível, retorne null. 2. Ancore todas as datas relativas (ex: \"hoje\", \"amanhã\", \"próxima terça\", \"dia 25\") na DATA DE REFERÊNCIA informada. 3. Formatos obrigatórios:    - data: \"AAAA-MM-DD\"    - horario: \"HH:MM\" (formato 24h)    - telefone: apenas dígitos com DDD (ex: \"11999998888\") ou null 4. Se faltar qualquer informação essencial para agendar (como nome, data, horário, procedimento ou profissional), liste o nome do campo dentro do array \"dados_faltantes\". 5. Retorne APENAS um objeto JSON válido. Sem markdown (```json), sem explicações, sem texto introdutório.  Estrutura JSON obrigatória: {   \"tipo_solicitacao\": \"NOVO_AGENDAMENTO\" | \"OUTRO\",   \"nome_cliente\": string | null,   \"telefone_whatsapp\": string | null,   \"data_agendamento\": string | null,   \"horario\": string | null,   \"profissional\": string | null,   \"procedimento\": string | null,   \"observacoes\": string | null,   \"confianca\": number (de 0.0 a 1.0),   \"dados_faltantes\": string[] }"
+            },
+            {
+              "type": "HumanMessagePromptTemplate",
+              "message": "=DATA DE REFERÊNCIA DO E-MAIL: {{ $json.referenceDateISO }} (Horário de Brasília: {{ $json.referenceDateBR }})\nREMETENTE: {{ $json.senderEmail }}\nASSUNTO: {{ $json.subject }}\n\nHISTÓRICO DA CONVERSA:\n{{ $json.cleanThreadContext }}"
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        624,
+        -176
+      ],
+      "id": "9ee15cce-f5c4-458d-b8b2-c1a883842a53",
+      "name": "Extrair dados com IA"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.statusDecisao }}",
+                    "rightValue": "APROVADO",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "c94474f2-aada-43e9-8592-5b276ac83d88"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "Aprovado"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "915844c3-c129-4381-818c-79eecd82d48a",
+                    "leftValue": "={{ $json.statusDecisao }}",
+                    "rightValue": "REPROVADO",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "=Reprovado"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        1120,
+        0
+      ],
+      "id": "a3af7a5c-d22b-43eb-9bf2-aa6d53535cfb",
+      "name": "Validar_Status_Decisao"
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8",
+          "mode": "list",
+          "cachedResultName": "Sistema de Agendamentos Clínica ",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "AGENDAMENTOS",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8/edit#gid=0"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "ID_Mensagem_Gmail",
+              "lookupValue": "={{ $('Validar e Estruturar Agendamento').item.json.messageId }}"
+            },
+            {
+              "lookupColumn": "Data_Agendamento",
+              "lookupValue": "={{ $json.dataAgendamento }}"
+            },
+            {
+              "lookupColumn": "Horario",
+              "lookupValue": "={{ $json.horario }}"
+            },
+            {
+              "lookupColumn": "Profissional",
+              "lookupValue": "={{ $json.profissional }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1296,
+        -128
+      ],
+      "id": "38591e28-866f-491f-b4a5-8344c5503d01",
+      "name": "Busca_duplicidade",
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "WrJWuE6v2g1UMjBN",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8",
+          "mode": "list",
+          "cachedResultName": "Sistema de Agendamentos Clínica ",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "AGENDAMENTOS",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "ID_Agendamento": "={{ $('Validar e Estruturar Agendamento').item.json.idAgendamento }}",
+            "Data_Agendamento": "={{ $('Validar e Estruturar Agendamento').item.json.dataAgendamento }}",
+            "Dia_Semana": "={{ $('Validar e Estruturar Agendamento').item.json.diaSemana }}",
+            "Horario": "={{ $('Validar e Estruturar Agendamento').item.json.horario }}",
+            "Nome_Cliente": "={{ $('Validar e Estruturar Agendamento').item.json.nomeCliente }}",
+            "Telefone_Whatsapp": "={{ $('Validar e Estruturar Agendamento').item.json.telefoneWhatsapp }}",
+            "Profissional": "={{ $('Validar e Estruturar Agendamento').item.json.profissional }}",
+            "Procedimento": "={{ $('Validar e Estruturar Agendamento').item.json.procedimento }}",
+            "Status": "={{ $('Validar e Estruturar Agendamento').item.json.status }}",
+            "Email_Cliente": "={{ $('Validar e Estruturar Agendamento').item.json.emailCliente }}",
+            "Observacoes": "={{ $('Validar_Status_Decisao').item.json.observacoes }}",
+            "Data_Processamento": "={{ $('Validar_Status_Decisao').item.json.dataProcessamento }}",
+            "ID_Thread_Gmail": "={{ $('Validar_Status_Decisao').item.json.threadId }}",
+            "ID_Mensagem_Gmail": "={{ $('Validar_Status_Decisao').item.json.messageId }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "ID_Agendamento",
+              "displayName": "ID_Agendamento",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Data_Agendamento",
+              "displayName": "Data_Agendamento",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Dia_Semana",
+              "displayName": "Dia_Semana",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Horario",
+              "displayName": "Horario",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Nome_Cliente",
+              "displayName": "Nome_Cliente",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Email_Cliente",
+              "displayName": "Email_Cliente",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Telefone_Whatsapp",
+              "displayName": "Telefone_Whatsapp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Profissional",
+              "displayName": "Profissional",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Procedimento",
+              "displayName": "Procedimento",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ID_Thread_Gmail",
+              "displayName": "ID_Thread_Gmail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ID_Mensagem_Gmail",
+              "displayName": "ID_Mensagem_Gmail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Data_Processamento",
+              "displayName": "Data_Processamento",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Observacoes",
+              "displayName": "Observacoes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1664,
+        -224
+      ],
+      "id": "a632980e-dad5-43cb-97c0-0e3f0da1e593",
+      "name": "Gravar_agendamentos",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "WrJWuE6v2g1UMjBN",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst results = [];\n\nconst diasSemana = [\n  'Domingo',\n  'Segunda-feira',\n  'Terça-feira',\n  'Quarta-feira',\n  'Quinta-feira',\n  'Sexta-feira',\n  'Sábado'\n];\n\nfor (let i = 0; i < items.length; i++) {\n  const item = items[i];\n  \n  // Recupera dados do nó 'Sanitizar e Montar Contexto' com fallback\n  let meta = {};\n  try {\n    meta = $('Sanitizar e Montar Contexto').itemMatching(i).json;\n  } catch (e) {\n    try {\n      meta = $('Sanitizar e Montar Contexto').first().json;\n    } catch (e2) {\n      meta = item.json;\n    }\n  }\n\n  const senderEmail = meta.senderEmail || item.json.senderEmail || '';\n  const messageId = meta.messageId || item.json.messageId || '';\n  const threadId = meta.threadId || item.json.threadId || '';\n  const subject = meta.subject || item.json.subject || 'Sem Assunto';\n\n  // 1. Extração do JSON retornado pela IA\n  let rawAiResponse = item.json.text || item.json.response?.text || item.json.output || item.json.message?.content || JSON.stringify(item.json);\n  rawAiResponse = rawAiResponse.replace(/```json/gi, '').replace(/```/g, '').trim();\n\n  let parsed = {};\n  try {\n    parsed = JSON.parse(rawAiResponse);\n  } catch (err) {\n    parsed = {\n      tipo_solicitacao: 'ERRO_PARSE',\n      dados_faltantes: ['falha_leitura_ia'],\n      confianca: 0\n    };\n  }\n\n  // 2. Validação dos campos obrigatórios\n  const requiredFields = ['nome_cliente', 'data_agendamento', 'horario', 'procedimento', 'profissional'];\n  const missingFields = [...(parsed.dados_faltantes || [])];\n\n  for (const field of requiredFields) {\n    if (!parsed[field] && !missingFields.includes(field)) {\n      missingFields.push(field);\n    }\n  }\n\n  // 3. Validação determinística do dia da semana\n  let diaSemanaCalculado = null;\n  let dataValida = false;\n\n  if (parsed.data_agendamento && /^\\d{4}-\\d{2}-\\d{2}$/.test(parsed.data_agendamento)) {\n    const [ano, mes, dia] = parsed.data_agendamento.split('-').map(Number);\n    const dateObj = new Date(ano, mes - 1, dia);\n    if (!isNaN(dateObj.getTime())) {\n      diaSemanaCalculado = diasSemana[dateObj.getDay()];\n      dataValida = true;\n    }\n  }\n\n  if (!dataValida && !missingFields.includes('data_agendamento')) {\n    missingFields.push('data_agendamento_invalida');\n  }\n\n  // 4. Decisão: Aprovado vs Revisão\n  const isAprovado = \n    parsed.tipo_solicitacao === 'NOVO_AGENDAMENTO' &&\n    missingFields.length === 0 &&\n    (parsed.confianca >= 0.75);\n\n  // 5. Geração de ID Único\n  const dateStr = (parsed.data_agendamento || new Date().toISOString().slice(0, 10)).replace(/-/g, '');\n  const randomHash = Math.random().toString(36).substring(2, 6).toUpperCase();\n  const idAgendamento = `AGD-${dateStr}-${randomHash}`;\n\n  const nowBR = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });\n\n  results.push({\n    json: {\n      messageId,\n      threadId,\n      senderEmail,\n      subject,\n      statusDecisao: isAprovado ? 'APROVADO' : 'REVISAO',\n      motivoRevisao: missingFields.length > 0 ? `DADOS_FALTANTES: ${missingFields.join(', ')}` : 'BAIXA_CONFIANCA_OU_TIPO_INVALIDO',\n      idAgendamento,\n      dataAgendamento: parsed.data_agendamento || null,\n      diaSemana: diaSemanaCalculado,\n      horario: parsed.horario || null,\n      nomeCliente: parsed.nome_cliente || null,\n      emailCliente: senderEmail,\n      telefoneWhatsapp: parsed.telefone_whatsapp || null,\n      profissional: parsed.profissional || null,\n      procedimento: parsed.procedimento || null,\n      status: isAprovado ? 'CONFIRMADO' : 'PENDENTE',\n      dataProcessamento: nowBR,\n      observacoes: parsed.observacoes || '',\n      rawJsonIA: JSON.stringify(parsed)\n    }\n  });\n}\n\nreturn results;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        928,
+        0
+      ],
+      "id": "6b215aac-c7a0-4901-8202-40736b6740aa",
+      "name": "Validar e Estruturar Agendamento"
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8",
+          "mode": "list",
+          "cachedResultName": "Sistema de Agendamentos Clínica ",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1974977547,
+          "mode": "list",
+          "cachedResultName": "REVISAO",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8/edit#gid=1974977547"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Data_Recebimento": "={{ $('Validar e Estruturar Agendamento').item.json.dataProcessamento }}",
+            "Email_Cliente": "={{ $('Validar e Estruturar Agendamento').item.json.emailCliente }}",
+            "Assunto": "={{ $('Validar e Estruturar Agendamento').item.json.subject }}",
+            "Motivo_Revisao": "={{ $('Validar e Estruturar Agendamento').item.json.motivoRevisao }}",
+            "Dados_Extraidos_JSON": "={{ $('Validar e Estruturar Agendamento').item.json.rawJsonIA }}",
+            "ID_Thread_Gmail": "={{ $('Validar e Estruturar Agendamento').item.json.threadId }}",
+            "Status_Revisao": "=PENDENTE"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Data_Recebimento",
+              "displayName": "Data_Recebimento",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Email_Cliente",
+              "displayName": "Email_Cliente",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Assunto",
+              "displayName": "Assunto",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Motivo_Revisao",
+              "displayName": "Motivo_Revisao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Dados_Extraidos_JSON",
+              "displayName": "Dados_Extraidos_JSON",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ID_Thread_Gmail",
+              "displayName": "ID_Thread_Gmail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status_Revisao",
+              "displayName": "Status_Revisao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1344,
+        96
+      ],
+      "id": "243bcd13-51ac-4406-a07c-f30127cd6564",
+      "name": "Gravar em REVISAO",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "WrJWuE6v2g1UMjBN",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8",
+          "mode": "list",
+          "cachedResultName": "Sistema de Agendamentos Clínica ",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1303407014,
+          "mode": "list",
+          "cachedResultName": "LOGS",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8/edit#gid=1303407014"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Data_Hora": "={{ $('Validar e Estruturar Agendamento').item.json.dataProcessamento }}",
+            "ID_Mensagem": "={{ $('Validar e Estruturar Agendamento').item.json.messageId }}",
+            "Remetente": "={{ $('Validar e Estruturar Agendamento').item.json.emailCliente }}",
+            "Assunto": "={{ $('Validar e Estruturar Agendamento').item.json.subject }}",
+            "Status_Execucao": "DUPLICADO",
+            "Detalhes_Log": "Mensagem já processada na thread."
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Data_Hora",
+              "displayName": "Data_Hora",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ID_Mensagem",
+              "displayName": "ID_Mensagem",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Remetente",
+              "displayName": "Remetente",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Assunto",
+              "displayName": "Assunto",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status_Execucao",
+              "displayName": "Status_Execucao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Detalhes_Log",
+              "displayName": "Detalhes_Log",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1680,
+        96
+      ],
+      "id": "e5073c0a-14e0-405a-9c7c-437ae0f1ec81",
+      "name": "Log Duplicado",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "WrJWuE6v2g1UMjBN",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "d01411d2-62a3-42d3-9208-752f878dc550",
+              "leftValue": "={{ $('Validar e Estruturar Agendamento').item.json.idAgendamento }}{{ $('Validar e Estruturar Agendamento').item.json.threadId }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "empty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1440,
+        -128
+      ],
+      "id": "f0f67b71-09e9-49ce-8554-7c175ae3c899",
+      "name": "Verificar se Ja Existe",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyX",
+              "value": 5,
+              "unit": "minutes"
+            }
+          ]
+        },
+        "filters": {
+          "labelIds": [
+            "Label_7874468130835459655"
+          ],
+          "readStatus": "both"
+        }
+      },
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        0
+      ],
+      "id": "2e20599e-c4f8-4f51-8387-b19efab78120",
+      "name": "Trigger - Agendamentos",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "VyectAratPGYCgpU",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8",
+          "mode": "list",
+          "cachedResultName": "Sistema de Agendamentos Clínica ",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": 1303407014,
+          "mode": "list",
+          "cachedResultName": "LOGS",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1Oe87Hyu7dx2t2dEYDTmyH3CNqM7p32CNRwpD9OOhPU8/edit#gid=1303407014"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Data_Hora": "={{ $('Validar e Estruturar Agendamento').item.json.dataProcessamento }}",
+            "ID_Mensagem": "={{ $('Validar e Estruturar Agendamento').item.json.messageId }}",
+            "Remetente": "={{ $('Validar e Estruturar Agendamento').item.json.emailCliente }}",
+            "Assunto": "={{ $('Validar e Estruturar Agendamento').item.json.subject }}",
+            "Status_Execucao": "={{ $('Validar e Estruturar Agendamento').item.json.status }}",
+            "Detalhes_Log": "=Agendamento criado ID {{ $('Validar e Estruturar Agendamento').item.json.idAgendamento }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Data_Hora",
+              "displayName": "Data_Hora",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "ID_Mensagem",
+              "displayName": "ID_Mensagem",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Remetente",
+              "displayName": "Remetente",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Assunto",
+              "displayName": "Assunto",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status_Execucao",
+              "displayName": "Status_Execucao",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Detalhes_Log",
+              "displayName": "Detalhes_Log",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        2112,
+        -224
+      ],
+      "id": "c47d47bd-8e22-4aa8-a403-202334c5e7b2",
+      "name": "Adicionar registro",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "WrJWuE6v2g1UMjBN",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.Email_Cliente }}",
+        "subject": "=Consulta Confirmada - Clínica Nino",
+        "emailType": "text",
+        "message": "=Olá, {{ $('Validar e Estruturar Agendamento').item.json.nomeCliente }}! \n\nSeu agendamento foi registrado com sucesso em nosso sistema:  \n\n📅 Data: {{ $('Validar e Estruturar Agendamento').item.json.dataAgendamento }} ({{ $('Validar e Estruturar Agendamento').item.json.diaSemana }})\n⏰ Horário: {{ $('Validar e Estruturar Agendamento').item.json.horario }} \n👨‍⚕️ Profissional: {{ $('Validar e Estruturar Agendamento').item.json.profissional }} \n📋 Procedimento: {{ $('Validar e Estruturar Agendamento').item.json.procedimento }} \n🔖 Código do Agendamento: {{ $('Validar e Estruturar Agendamento').item.json.idAgendamento }}  \n\nCaso precise remarcar ou cancelar, basta nos responder por este mesmo e-mail.  \n\nAt.te, Clínica Nino.",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        1888,
+        -224
+      ],
+      "id": "8c9a1650-8e1b-43f0-9922-91e5583e081b",
+      "name": "Enviar email confirmacao",
+      "webhookId": "39c1cbe3-3d7b-4336-a407-f53050f35375",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "VyectAratPGYCgpU",
+          "name": "Gmail account"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Obter thread completa": {
+      "main": [
+        [
+          {
+            "node": "Sanitizar e Montar Contexto",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Extrair dados com IA",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extrair dados com IA": {
+      "main": [
+        [
+          {
+            "node": "Validar e Estruturar Agendamento",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sanitizar e Montar Contexto": {
+      "main": [
+        [
+          {
+            "node": "Extrair dados com IA",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar_Status_Decisao": {
+      "main": [
+        [
+          {
+            "node": "Busca_duplicidade",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gravar em REVISAO",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Busca_duplicidade": {
+      "main": [
+        [
+          {
+            "node": "Verificar se Ja Existe",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar e Estruturar Agendamento": {
+      "main": [
+        [
+          {
+            "node": "Validar_Status_Decisao",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gravar_agendamentos": {
+      "main": [
+        [
+          {
+            "node": "Enviar email confirmacao",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gravar em REVISAO": {
+      "main": [
+        [
+          {
+            "node": "Log Duplicado",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verificar se Ja Existe": {
+      "main": [
+        [
+          {
+            "node": "Gravar_agendamentos",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Duplicado",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trigger - Agendamentos": {
+      "main": [
+        [
+          {
+            "node": "Obter thread completa",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enviar email confirmacao": {
+      "main": [
+        [
+          {
+            "node": "Adicionar registro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "a59c719a-e4e5-4bb1-b2d7-54ad652dd5f0",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "97fe087874b1122829a29a778e6bb4f7a5773ccc4e156ad18dc0c23abea4984b"
+  },
+  "nodeGroups": [],
+  "id": "sXTsbHSQbs6LA88d",
+  "tags": []
+}
